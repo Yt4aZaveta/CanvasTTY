@@ -43,7 +43,7 @@ const MAX_RESPONSE_BYTES = 1_400_000;
 const OUTPUT_BUDGET_BYTES = 480_000;
 const DOCUMENT_PAGE_SIZE = 384_000;
 const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
-const TTL = 60 * 60 * 1000;
+export const DUO_INVITATION_TTL_MS = 60 * 60 * 1000;
 const PEER_LEASE_MS = 15_000;
 const DRAG_LOCK_MS = 3500;
 const MAX_RECONNECT_ATTEMPTS = 2;
@@ -443,7 +443,7 @@ export class CanvasDuoService {
       this.fullCanvas = true;
       this.documentSync = true;
       this.workspaceId = `demo-${randomUUID()}`;
-      this.expiresAt = Date.now() + TTL;
+      this.expiresAt = Date.now() + DUO_INVITATION_TTL_MS;
       this.connectedPeer = "demo-peer";
       this.peerLastSeen = Date.now();
       this.lastSuccessAt = Date.now();
@@ -518,7 +518,7 @@ export class CanvasDuoService {
         });
       }
       const generation = this.generation;
-      this.key = randomBytes(32); this.expiresAt = Date.now() + TTL;
+      this.key = randomBytes(32); this.expiresAt = Date.now() + DUO_INVITATION_TTL_MS;
       if (command.transport !== 'lan') {
         try {
           const key = this.key;
@@ -530,7 +530,7 @@ export class CanvasDuoService {
           if (generation !== this.generation) { await peer.transport.stop(); throw new Error("Duo connection cancelled."); }
           this.peerHost = peer.transport;
           this.invites = ['canvasduo://' + Buffer.from(JSON.stringify(peer.invite)).toString('base64url')];
-          this.timer = setTimeout(() => { if(!this.connectedPeer || Date.now()-this.peerLastSeen>PEER_LEASE_MS) void this.stop(); }, TTL); this.timer.unref();
+          this.timer = setTimeout(() => { if(!this.connectedPeer || Date.now()-this.peerLastSeen>PEER_LEASE_MS) void this.stop(); }, DUO_INVITATION_TTL_MS); this.timer.unref();
           this.startUpdates(generation);
           return {state:this.state()};
         } catch (error) { trace.record('host-failed',error); if (generation === this.generation) await this.stop(); throw new Error('Cannot establish a direct Duo connection on this network.'); }
@@ -558,7 +558,7 @@ export class CanvasDuoService {
       const port = (server.address() as AddressInfo).port;
       const hosts = Object.values(networkInterfaces()).flatMap(v => v ?? []).filter(v => v.family === "IPv4" && !v.internal && duoLanAddress(v.address)).map(v => v.address);
       this.invites = [...new Set(hosts.length ? hosts : ["127.0.0.1"])].map(host => "canvasduo://" + Buffer.from(JSON.stringify({ version: 1, host, port, key: this.key!.toString("base64url") })).toString("base64url"));
-      this.timer = setTimeout(() => { if(!this.connectedPeer || Date.now()-this.peerLastSeen>PEER_LEASE_MS) void this.stop(); }, TTL); this.timer.unref();
+      this.timer = setTimeout(() => { if(!this.connectedPeer || Date.now()-this.peerLastSeen>PEER_LEASE_MS) void this.stop(); }, DUO_INVITATION_TTL_MS); this.timer.unref();
       this.startUpdates(generation);
       return { state: this.state() };
     }
@@ -887,7 +887,7 @@ export class CanvasDuoService {
       if(command.action==='document-edit'){
         if(!authorized())throw Error('The host has not granted shared workspace control.');
         await this.options.document.edit(command.ops!,authorized);
-      }else result=await this.options.document.resource(command.channel!,command.args!,authorized,author==='host'||this.manage,connected);
+      }else result=await this.options.document.resource(command.channel!,command.args!,authorized,author==='host'||this.manage,connected, author === 'host' ? 'host' : `guest:${generation}:${epoch}`);
       if(!connected())throw Error('Duo session changed.');
       if (command.action === 'resource') return { partial:true, cards:[], comments:[], cursors:[], result,
         expiresAt:this.expiresAt, workspaceId:this.workspaceId, manage:this.manage, fullCanvas:true, documentSync:true };
