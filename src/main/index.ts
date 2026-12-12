@@ -986,7 +986,7 @@ async function initializeServices(ipc: IpcRegistrar): Promise<void> {
     mascots: mascotManager,
     settings,
     recheckProviderClis: async () => {
-      const refreshed = await settings.refreshAvailableProviders((overrides) => {
+      await settings.refreshAvailableProviders((overrides) => {
         providerClis!.setOverrides(overrides);
         providerModels.providerClisRefreshed();
         agentBrowserBridge?.providerClisRefreshed();
@@ -994,7 +994,7 @@ async function initializeServices(ipc: IpcRegistrar): Promise<void> {
         return providerCliAvailability(providerClis!);
       });
       await limitsService!.providerClisRefreshed();
-      return { availability: refreshed.availability, settings: settings.get() };
+      return settings.getWithAvailability();
     },
     terminals: terminalManager,
     limits: limitsService,

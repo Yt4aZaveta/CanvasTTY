@@ -344,6 +344,15 @@ export class SettingsStore {
     return structuredClone(this.value);
   }
 
+  getWithAvailability(): { availability: AgentCliAvailability; settings: AppSettings } {
+    return {
+      availability: Object.fromEntries(
+        AGENT_PROVIDERS.map((provider) => [provider, this.availableProviders.has(provider)])
+      ) as AgentCliAvailability,
+      settings: this.get()
+    };
+  }
+
   get isNewProfile(): boolean {
     return this.newProfile;
   }

@@ -1461,6 +1461,10 @@ test("a concurrent provider refresh uses the queued CLI override before pruning 
     assert.deepEqual(settings.providerCliOverrides, { codex });
     assertCodexSelected(settings);
   }
+  const coherent = store.getWithAvailability();
+  assert.equal(coherent.availability.codex, true);
+  assert.equal(coherent.availability.claude, false);
+  assert.deepEqual(coherent.settings, store.get());
 });
 
 test("load uses unfiltered defaults for missing canvas and radial lists before applying CLI availability", async (t) => {

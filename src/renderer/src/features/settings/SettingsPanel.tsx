@@ -578,7 +578,7 @@ export function SettingsPanel({
 
   const savedCliOverridesRef = useRef<Partial<Record<AgentProviderId, string>>>(settings.providerCliOverrides ?? {});
   const cliOverrideQueueRef = useRef(Promise.resolve());
-  const pendingCliOverridesRef = useRef<Partial<Record<AgentProviderId, string | null>>>({});
+  const pendingCliOverridesRef = useRef<Partial<Record<AgentProviderId, { value: string | null }>>>({});
   const dirtyCliOverrideProvidersRef = useRef(new Set<AgentProviderId>());
 
   useEffect(() => {
@@ -599,12 +599,13 @@ export function SettingsPanel({
     const trimmed = rawValue.trim();
     dirtyCliOverrideProvidersRef.current.delete(provider);
     const pending = pendingCliOverridesRef.current[provider];
-    const current = pending === undefined ? savedCliOverridesRef.current[provider] : pending;
+    const current = pending === undefined ? savedCliOverridesRef.current[provider] : pending.value;
     setCliOverrideDrafts((prev) => ({ ...prev, [provider]: trimmed }));
     if (trimmed === (current ?? "")) return;
 
     const target = trimmed || null;
-    pendingCliOverridesRef.current[provider] = target;
+    const pendingEntry = { value: target };
+    pendingCliOverridesRef.current[provider] = pendingEntry;
     cliOverrideQueueRef.current = cliOverrideQueueRef.current.then(async () => {
       let ok = false;
       try {
@@ -618,7 +619,7 @@ export function SettingsPanel({
       } catch {
         // Treat rejections as failed saves without breaking the queue.
       } finally {
-        if (pendingCliOverridesRef.current[provider] === target) {
+        if (pendingCliOverridesRef.current[provider] === pendingEntry) {
           delete pendingCliOverridesRef.current[provider];
         }
         if (!ok && !dirtyCliOverrideProvidersRef.current.has(provider) && pendingCliOverridesRef.current[provider] === undefined) {

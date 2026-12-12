@@ -626,6 +626,53 @@ test("SettingsPanel queues CLI overrides, preserves dirty drafts and rolls back 
   assert.deepEqual(saves[3], { codex, claude, qwen });
 });
 
+test("SettingsPanel preserves a newer queued override with the same path when an earlier save fails", async () => {
+  const panel = await readFile(new URL("../src/renderer/src/features/settings/SettingsPanel.tsx", import.meta.url), "utf8");
+  const start = panel.indexOf("const [cliOverrideDrafts,");
+  const end = panel.indexOf("const changeAgentDefaultProfile =", start);
+  const { code } = transformSync(panel.slice(start, end), { loader: "ts", target: "esnext" });
+  const settings = { providerCliOverrides: {} };
+  const pendingSaves = [deferred(), deferred(), deferred()];
+  const saves = [];
+  let drafts;
+  let syncDrafts;
+  const scope = {
+    settings, AGENT_PROVIDERS,
+    useState(init) {
+      drafts = init();
+      return [drafts, (update) => { drafts = update(drafts); }];
+    },
+    useRef: (current) => ({ current }),
+    useEffect: (effect) => { syncDrafts = effect; },
+    onSaveCliOverrides: async (overrides) => {
+      saves.push({ ...overrides });
+      return pendingSaves[saves.length - 1].promise;
+    }
+  };
+  const { commit, queue, saved } = new Function(...Object.keys(scope), `${code}
+    return { commit: commitProviderCliOverride, queue: cliOverrideQueueRef, saved: savedCliOverridesRef };`)(...Object.values(scope));
+  syncDrafts();
+
+  commit("codex", "/a");
+  const firstSave = queue.current;
+  commit("codex", "/b");
+  commit("codex", "/a");
+  assert.equal(drafts.codex, "/a");
+
+  pendingSaves[0].resolve(false);
+  await firstSave;
+  assert.equal(drafts.codex, "/a", "failed earlier /a must not roll back newer queued /a");
+  syncDrafts();
+  assert.equal(drafts.codex, "/a", "newer queued /a must remain pending across settings sync");
+
+  pendingSaves[1].resolve(true);
+  pendingSaves[2].resolve(true);
+  await queue.current;
+  assert.deepEqual(saves, [{ codex: "/a" }, { codex: "/b" }, { codex: "/a" }]);
+  assert.deepEqual(saved.current, { codex: "/a" });
+  assert.equal(drafts.codex, "/a");
+});
+
 test("a rejected override skips settings.get when a newer locale save starts during availability recovery", async () => {
   const reading = deferred();
   const availability = deferred();
