@@ -3,6 +3,7 @@ import { filterUnavailableProviders } from "../../shared/providerSelections.ts";
 import { normalizeProjectHistory } from "./projectHistory.ts";
 import { normalizeDuoCursorDesign, normalizeDuoCursorNickname } from "../../shared/canvasDuo.ts";
 import { homedir } from "node:os";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -132,10 +133,15 @@ const SHORTCUT_MODIFIERS = new Set(["Ctrl", "Alt", "Shift", "Meta"]);
 
 type CommitSettings = (publish: () => Promise<void>) => Promise<void>;
 
+function availableProviderIds(availability?: AgentCliAvailability): ReadonlySet<AgentProviderId> {
+  return new Set(availability ? AGENT_PROVIDERS.filter((provider) => availability[provider]) : AGENT_PROVIDERS);
+}
+
 export class SettingsStore {
   private readonly filePath: string;
   private readonly platform: CanvasNavigationPlatform;
   private readonly projectPlatform: string;
+  private readonly defaults: AppSettings;
   private value: AppSettings;
   private hasPersistedLegacyWheelCapture = false;
   private writeQueue = Promise.resolve();
@@ -147,14 +153,14 @@ export class SettingsStore {
     this.filePath = join(userDataPath, "settings.json");
     this.platform = canvasNavigationPlatform(platform);
     this.projectPlatform = platform;
-    this.availableProviders = new Set(availability
-      ? AGENT_PROVIDERS.filter((provider) => availability[provider])
-      : AGENT_PROVIDERS);
-    this.value = filterUnavailableProviders(createDefaults(systemLocale, platform), this.availableProviders);
+    this.defaults = createDefaults(systemLocale, platform);
+    this.availableProviders = availableProviderIds(availability);
+    this.value = filterUnavailableProviders(this.defaults, this.availableProviders);
   }
 
-  async load(): Promise<AppSettings> {
+  async load(resolveAvailability?: (overrides: AppSettings["providerCliOverrides"]) => AgentCliAvailability): Promise<AppSettings> {
     let sourceRead = false;
+    let resolvingAvailability = false;
     try {
       const raw = await readFile(this.filePath, "utf8");
       const candidate: unknown = JSON.parse(raw);
@@ -290,15 +296,24 @@ export class SettingsStore {
         }
       }
       const normalized = normalizeSettings(migratedCandidate, {
-        ...this.value,
+        ...this.defaults,
         useScrollWheelToZoom: true
       }, this.platform, this.projectPlatform);
+      // Resolve custom CLI paths before pruning and persisting the user's selections.
+      if (resolveAvailability) {
+        resolvingAvailability = true;
+        const availability = resolveAvailability(normalized.providerCliOverrides);
+        assert(AGENT_PROVIDERS.every((id) => typeof availability[id] === "boolean"), "Incomplete CLI availability during settings load");
+        this.availableProviders = availableProviderIds(availability);
+        resolvingAvailability = false;
+      }
       this.value = filterUnavailableProviders(normalized, this.availableProviders);
       const availabilityChanged = normalized !== this.value;
       if (!this.value.persistCanvasRegions) this.value.canvasRegions = [];
       if (!this.value.persistStickyNotes) this.value.stickyNotes = [];
       if (!futureVersion && (needsMigration || availabilityChanged)) await this.queuePersist();
     } catch (error) {
+      if (resolvingAvailability) throw error;
       if (isMissingFile(error)) {
         this.persistenceError = null;
         await this.queuePersist();
@@ -334,19 +349,38 @@ export class SettingsStore {
   }
 
   async setAvailableProviders(availability: AgentCliAvailability): Promise<AppSettings> {
-    this.availableProviders = new Set(AGENT_PROVIDERS.filter((provider) => availability[provider]));
+    return (await this.applyAvailableProviders(() => availability, false)).settings;
+  }
+
+  async refreshAvailableProviders(
+    resolveAvailability: (overrides: AppSettings["providerCliOverrides"]) => AgentCliAvailability
+  ): Promise<{ availability: AgentCliAvailability; settings: AppSettings }> {
+    return this.applyAvailableProviders(resolveAvailability, true);
+  }
+
+  private async applyAvailableProviders(
+    resolveAvailability: (overrides: AppSettings["providerCliOverrides"]) => AgentCliAvailability,
+    validate: boolean
+  ): Promise<{ availability: AgentCliAvailability; settings: AppSettings }> {
+    let availability!: AgentCliAvailability;
     // Filter in queue order: a snapshot taken while an update() is still
     // writing lacks that update, and persisting it afterwards dropped the
     // update from the file (it stayed only in memory).
     const write = this.writeQueue.catch(() => undefined).then(async () => {
+      availability = resolveAvailability(this.value.providerCliOverrides);
+      if (validate) {
+        assert(AGENT_PROVIDERS.every((id) => typeof availability[id] === "boolean"), "Incomplete CLI availability");
+      }
+      this.availableProviders = availableProviderIds(availability);
       const filtered = filterUnavailableProviders(this.value, this.availableProviders);
-      if (this.value === filtered) return;
-      await this.persist(filtered);
-      this.value = filtered;
+      if (this.value !== filtered) {
+        await this.persist(filtered);
+        this.value = filtered;
+      }
     });
     this.writeQueue = write;
     await write;
-    return this.get();
+    return { availability, settings: this.get() };
   }
 
   async update(patch: Partial<AppSettings>): Promise<AppSettings> {

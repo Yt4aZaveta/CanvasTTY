@@ -21,18 +21,19 @@ async function terminalHandlers(isMacOS, zoom = 1, { snapEnabled = false, positi
   const code = transformSync(source.slice(start, end), { loader: "ts", target: "esnext" }).code;
   const initial = { position, size: { width: 800, height: 500 } };
   const liveBounds = { current: initial };
+  const deferredBounds = { current: null };
   const commits = [];
   const duoDragStream = { current: { active: false } };
   const previews = [];
   const handlers = new Function("window", "dragState", "resizeState", "deferredBounds", "liveBounds", "session", "camera", "snapEnabled", "getSnapTargets", "snapMove", "constrainResize", "snapResize", "setPosition", "setSize", "onBoundsChange", "remoteDragRef", "duoWorkspace", "duoDragStream", "flushDuoDrag", "stopDuoDragStream", "boundsChanged", "isGroupDragCapture",
     code + ";return {startDrag, drag, endDrag, cancelDrag, startResize, resizeCard, endResize, cancelResize};")(
-      { canvasTTY: { window: { isMacOS } } }, { current: null }, { current: null }, { current: null }, liveBounds,
+      { canvasTTY: { window: { isMacOS } } }, { current: null }, { current: null }, deferredBounds, liveBounds,
       { id: "own-test", ...initial }, { get: () => ({ zoom }) }, snapEnabled, () => [], snapMove, constrainResize, snapResize,
       () => {}, () => {}, (id, bounds) => commits.push({ id, bounds }),
       { current: undefined }, { get: () => ({ connected, reply: connected ? { state: { role: "host" } } : null }) },
       duoDragStream, () => previews.push(duoDragStream.current.latestPos), () => { duoDragStream.current.active = false; },
       boundsChanged, isGroupDragCapture);
-  return { ...handlers, liveBounds, commits, initial, previews };
+  return { ...handlers, liveBounds, deferredBounds, duoDragStream, commits, initial, previews };
 }
 const event = (x, y, extra = {}) => ({
   pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: y,
@@ -62,7 +63,25 @@ test("terminal clicks and movement along a resize edge preserve off-grid bounds"
   h.endResize(event(10, 20, { buttons: 0 }));
   h.startResize(event(10, 20), "e");
   h.endResize(event(10, 60, { buttons: 0 }));
-  assert.deepEqual(h.commits.map(({ bounds }) => bounds), [h.initial, h.initial, h.initial]);
+  assert.deepEqual(h.liveBounds.current, h.initial);
+  assert.deepEqual(h.commits, []);
+});
+
+test("an unmoved host press neither locks the Duo card nor overwrites a late guest move", async () => {
+  const h = await terminalHandlers(true, 1, { ...offGrid, connected: true });
+  const guest = { ...h.initial, position: { x: 241, y: 319 } };
+  h.startDrag(event(10, 20));
+  h.drag(event(10, 20));
+  assert.equal(h.duoDragStream.current.active, false);
+  assert.deepEqual(h.previews, []);
+  h.deferredBounds.current = guest;
+  h.endDrag(event(10, 20, { buttons: 0 }));
+  assert.deepEqual(h.liveBounds.current, guest);
+  assert.equal(h.deferredBounds.current, null);
+  h.startDrag(event(10, 20));
+  h.endDrag(event(10, 20, { buttons: 0 }));
+  assert.deepEqual(h.previews, []);
+  assert.deepEqual(h.commits, []);
 });
 
 test("returning to the press restores off-grid terminal bounds and Duo preview", async () => {
@@ -70,14 +89,15 @@ test("returning to the press restores off-grid terminal bounds and Duo preview",
   h.startDrag(event(0, 0));
   h.drag(event(20, 20));
   h.drag(event(0, 0));
-  assert.deepEqual(h.previews, [h.initial.position, { x: 120, y: 230 }, h.initial.position]);
+  assert.deepEqual(h.previews, [{ x: 120, y: 230 }, h.initial.position]);
   assert.deepEqual(h.liveBounds.current, h.initial);
   h.endDrag(event(0, 0, { buttons: 0 }));
   h.startResize(event(0, 0), "nw");
   h.resizeCard(event(20, 20));
   assert.notDeepEqual(h.liveBounds.current, h.initial);
   h.endResize(event(0, 0, { buttons: 0 }));
-  assert.deepEqual(h.commits.map(({ bounds }) => bounds), [h.initial, h.initial]);
+  assert.deepEqual(h.liveBounds.current, h.initial);
+  assert.deepEqual(h.commits, []);
 });
 
 test("terminal snaps a fast release and commits the last snapped resize on capture loss", async () => {

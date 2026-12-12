@@ -517,6 +517,12 @@ function TerminalCardView({
   };
 
   const remoteDragging = Boolean(remoteDrag);
+  useLayoutEffect(() => {
+    if (!remoteDragging) return;
+    cancelDrag();
+    cancelResize();
+  }, [remoteDragging]);
+
   useEffect(() => {
     const bounds = { position: session.position, size: session.size };
     if (dragState.current || resizeState.current) {
@@ -1548,15 +1554,6 @@ function TerminalCardView({
       startBounds: liveBounds.current,
       snapTargets: snapEnabled ? getSnapTargets() : []
     };
-    const view = duoWorkspace.get();
-    if (view.connected && view.reply?.state.role && view.reply.state.role !== "idle") {
-      const stream = duoDragStream.current;
-      stream.active = true;
-      stream.lastSentAt = 0;
-      stream.lastSentPos = null;
-      stream.latestPos = liveBounds.current.position;
-      flushDuoDrag();
-    }
   };
 
   const drag = (event: React.PointerEvent<HTMLElement>, final = false): void => {
@@ -1573,10 +1570,18 @@ function TerminalCardView({
       ? snapMove(rawPosition, state.startBounds.size, state.snapTargets)
       : rawPosition;
     applyLiveBounds({ position: nextPosition, size: state.startBounds.size });
-    if (!final && duoDragStream.current.active) {
-      duoDragStream.current.latestPos = nextPosition;
-      flushDuoDrag();
+    if (final) return;
+    const stream = duoDragStream.current;
+    if (!stream.active) {
+      // A click must not lock out a peer's pending bounds update.
+      if (!boundsChanged(state.startBounds, liveBounds.current)) return;
+      const view = duoWorkspace.get();
+      if (!view.connected || !view.reply?.state.role || view.reply.state.role === "idle") return;
+      stream.active = true;
+      stream.lastSentAt = 0;
     }
+    stream.latestPos = nextPosition;
+    flushDuoDrag();
   };
 
   const endDrag = (event: React.PointerEvent<HTMLElement>): void => {
@@ -1588,8 +1593,8 @@ function TerminalCardView({
     }
     drag(event, true);
     dragState.current = null;
-    stopDuoDragStream();
     finishGesture(state.startBounds);
+    stopDuoDragStream();
   };
 
   // A group drag takes pointer capture without a pointerup; drop local state and restore
@@ -1601,38 +1606,14 @@ function TerminalCardView({
     if (!state || (event && state.pointerId !== event.pointerId)) return;
     dragState.current = null;
     stopDuoDragStream();
-    if (isGroupDragCapture(event)) {
-      const restore = deferredBounds.current ?? state.startBounds;
-      deferredBounds.current = null;
-      applyLiveBounds(restore);
-      return;
-    }
-    if (boundsChanged(state.startBounds, liveBounds.current)) {
-      deferredBounds.current = null;
-      onBoundsChange(session.id, liveBounds.current);
-      return;
-    }
-    if (!resizeState.current && deferredBounds.current) {
-      const next = deferredBounds.current;
-      deferredBounds.current = null;
-      applyLiveBounds(next);
-    }
+    finishGesture(state.startBounds, isGroupDragCapture(event));
   };
 
   const cancelResize = (event?: React.PointerEvent<HTMLDivElement>): void => {
     const state = resizeState.current;
     if (!state || (event && state.pointerId !== event.pointerId)) return;
     resizeState.current = null;
-    if (boundsChanged(state.startBounds, liveBounds.current)) {
-      deferredBounds.current = null;
-      onBoundsChange(session.id, liveBounds.current);
-      return;
-    }
-    if (!dragState.current && deferredBounds.current) {
-      const next = deferredBounds.current;
-      deferredBounds.current = null;
-      applyLiveBounds(next);
-    }
+    finishGesture(state.startBounds);
   };
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>, direction: ResizeDirection): void => {
@@ -1699,18 +1680,18 @@ function TerminalCardView({
     setSize(bounds.size);
   };
 
-  const finishGesture = (startBounds: SessionBounds): void => {
-    if (boundsChanged(startBounds, liveBounds.current)) {
+  const finishGesture = (startBounds: SessionBounds, groupDrag = false): void => {
+    if (groupDrag || remoteDragRef.current) {
+      const restore = deferredBounds.current ?? startBounds;
+      deferredBounds.current = null;
+      applyLiveBounds(restore);
+    } else if (boundsChanged(startBounds, liveBounds.current)) {
       deferredBounds.current = null;
       onBoundsChange(session.id, liveBounds.current);
-    } else if (deferredBounds.current) {
-      if (!dragState.current && !resizeState.current) {
-        const next = deferredBounds.current;
-        deferredBounds.current = null;
-        applyLiveBounds(next);
-      }
-    } else {
-      onBoundsChange(session.id, liveBounds.current);
+    } else if (deferredBounds.current && !dragState.current && !resizeState.current) {
+      const next = deferredBounds.current;
+      deferredBounds.current = null;
+      applyLiveBounds(next);
     }
   };
 

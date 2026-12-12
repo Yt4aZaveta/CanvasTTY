@@ -437,6 +437,8 @@ export function App(): React.JSX.Element {
   const [limitsLoadState, setLimitsLoadState] = useState<LimitsLoadState>("loading");
   const [limitsRevision, setLimitsRevision] = useState(0);
   const [agentAvailability, setAgentAvailability] = useState<AgentCliAvailability | null>(null);
+  const [availabilityConfirmed, setAvailabilityConfirmed] = useState(false);
+  const [pendingOverrideWrites, setPendingOverrideWrites] = useState(0);
   const availabilitySequenceRef = useRef(0);
   const availableProviders = useMemo(
     () => new Set(AGENT_PROVIDERS.filter((provider) => agentAvailability?.[provider])),
@@ -447,7 +449,14 @@ export function App(): React.JSX.Element {
     () => filterUnavailableProviders(rawSettings, availableProviders),
     [rawSettings, availableProviders]
   );
+  const editorSettings = availabilityConfirmed && pendingOverrideWrites === 0 ? settings : rawSettings;
   const [mediaData, setMediaData] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    // A later override must not revive selections already pruned by main.
+    if (editorSettings !== rawSettings) {
+      setSettings((current) => current === rawSettings ? editorSettings : current);
+    }
+  }, [editorSettings, rawSettings]);
   const [plugins, setPlugins] = useState<InstalledPlugin[]>([]);
   const [mascotProjects, setMascotProjects] = useState<MascotProjectSummary[]>([]);
   useEffect(() => { let active=true; void window.canvasTTY.plugins.list().then(items=>{if(active)setPlugins(items);}).catch(()=>undefined); return()=>{active=false;}; }, [duoDocument, duoView.reply?.snapshot?.document?.plugins]);
@@ -693,12 +702,12 @@ export function App(): React.JSX.Element {
     let active = true;
     // Cards removed before the startup list arrives: that list is older and must not restore them.
     const removedBeforeList = new Set<string>();
-    const unsubscribeSession = window.canvasTTY.terminal.onSession(({ session }) => {
+    const unsubscribeSession = window.canvasTTY.terminal.onSession(({ session, rejectedBounds }) => {
       if (!active) return;
       const pending = pendingSessionBoundsRef.current.get(session.id);
       let reconciled = session;
       if (pending) {
-        if (boundsEqual(session, pending.bounds) || Date.now() > pending.expiresAt) {
+        if (boundsEqual(rejectedBounds ?? session, pending.bounds) || Date.now() > pending.expiresAt) {
           pendingSessionBoundsRef.current.delete(session.id);
         } else {
           reconciled = { ...session, position: pending.bounds.position, size: pending.bounds.size };
@@ -749,6 +758,7 @@ export function App(): React.JSX.Element {
         if (!active) return;
         setSettings(snapshot.settings);
         setAgentAvailability(snapshot.availability);
+        setAvailabilityConfirmed(true);
         setSessions((current) => mergeSessionSnapshots(current, snapshot.sessions, removedBeforeList));
         setPlugins(snapshot.plugins);
         if (isHomeCamera.current) setCamera(homeCamera(snapshot.settings.homeGridSize));
@@ -937,7 +947,9 @@ export function App(): React.JSX.Element {
   }, []);
 
   const persistSettings = useCallback(async (patch: Partial<AppSettings>): Promise<void> => {
-    await runSequencedSettingsOp((apply) =>
+    const changesOverrides = "providerCliOverrides" in patch;
+    if (changesOverrides) setPendingOverrideWrites((count) => count + 1);
+    const save = runSequencedSettingsOp((apply) =>
       persistSettingsUpdate(
         (nextPatch) => {
           dispatchingSettingsUpdateRef.current = true;
@@ -951,14 +963,48 @@ export function App(): React.JSX.Element {
         patch
       )
     );
-    if ("providerCliOverrides" in patch) {
+    const saveSequence = settingsSaveSequenceRef.current;
+    if (!changesOverrides) return save;
+    let saveFailed = false;
+    let saveError: unknown;
+    try {
+      try {
+        await save;
+      } catch (error) {
+        saveFailed = true;
+        saveError = error;
+      }
+
+      setAvailabilityConfirmed(false);
       const sequence = ++availabilitySequenceRef.current;
       try {
         const availability = await window.canvasTTY.agents.availability();
-        if (sequence === availabilitySequenceRef.current) setAgentAvailability(availability);
+        if (sequence === availabilitySequenceRef.current) {
+          setAgentAvailability(availability);
+          setAvailabilityConfirmed(true);
+        }
       } catch {
         if (sequence === availabilitySequenceRef.current) showToast(t(settingsRef.current.locale, "agentCliRecheckFailed"));
       }
+
+      if (saveFailed && settingsSaveSequenceRef.current === saveSequence && typeof window.canvasTTY.settings.get === "function") {
+        try {
+          await runSequencedSettingsOp(async (apply) => {
+            const updated = await window.canvasTTY.settings.get();
+            apply(updated);
+          });
+        } catch {
+          // Preserve the original save error; this refresh is best-effort.
+        }
+      }
+
+      setLimits(null);
+      setLimitsLoadState("loading");
+      setLimitsRevision((current) => current + 1);
+
+      if (saveFailed) throw saveError;
+    } finally {
+      setPendingOverrideWrites((count) => count - 1);
     }
   }, [runSequencedSettingsOp, showToast]);
 
@@ -972,12 +1018,17 @@ export function App(): React.JSX.Element {
 
   const recheckAgentClis = useCallback(async (): Promise<void> => {
     const sequence = ++availabilitySequenceRef.current;
+    // Main can already save newly detected providers while the recheck waits for limits.
+    setAvailabilityConfirmed(false);
     const result = await runSequencedSettingsOp(async (apply) => {
       const next = await window.canvasTTY.agents.recheck();
       apply(next.settings);
       return next;
     });
-    if (sequence === availabilitySequenceRef.current) setAgentAvailability(result.availability);
+    if (sequence === availabilitySequenceRef.current) {
+      setAgentAvailability(result.availability);
+      setAvailabilityConfirmed(true);
+    }
     setLimits(null);
     setLimitsLoadState("loading");
     setLimitsRevision((current) => current + 1);
@@ -2788,6 +2839,7 @@ export function App(): React.JSX.Element {
           onPresenceChange={setSettingsPresent}
           openUpdatesRequest={openUpdatesRequest}
           settings={settings}
+          rawSettings={editorSettings}
           backgroundsSuspended={backgroundsSuspended}
           designDisabled={designDisabled}
           sharedCanvasGuest={duoGuest && duoFullCanvas && !duoView.reply?.state.manage}
@@ -2800,6 +2852,15 @@ export function App(): React.JSX.Element {
           materialStorage={materials.snapshot.storage}
           onClose={() => setSettingsOpen(false)}
           onChange={saveSettings}
+          onSaveCliOverrides={async (providerCliOverrides) => {
+            try {
+              await persistSettings({ providerCliOverrides });
+              return true;
+            } catch {
+              showToast(t(settingsRef.current.locale, "settingsFailed"));
+              return false;
+            }
+          }}
           onPreviewPlugin={previewPlugin}
           onInstallPlugin={installPlugin}
           onSearchPlugins={searchPlugins}

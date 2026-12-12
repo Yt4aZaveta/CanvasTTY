@@ -22,6 +22,8 @@ import {
   isGroupDragCapture
 } from "../src/renderer/src/features/workspace/canvasSelectionGesture.ts";
 import { MAX_BROWSER_CARD_OCCLUSIONS } from "../src/shared/browserViewportCoverage.ts";
+import { IPC } from "../src/shared/contracts.ts";
+import { upsertSession } from "../src/renderer/src/lib/sessionReconciliation.ts";
 
 const bounds = (x, y, width = 200, height = 120) => ({
   position: { x, y },
@@ -139,11 +141,14 @@ test("per-session canvas state forgets closed sessions and keeps its identity wh
   assert.match(source, /setMasterPixelSkinSessionIds\(\(current\) => keepLiveIds\(current, liveSessionIds\)\)/u);
 });
 
-test("a drag or resize interrupted by lost pointer capture commits moved bounds and reverts only on group-drag takeover", async () => {
+test("a local drag or resize interrupted by lost pointer capture commits moved bounds unless a group drag takes over", async () => {
   const read = (path) => readFile(new URL(`../src/renderer/src/features/${path}`, import.meta.url), "utf8");
   const card = await read("terminal/TerminalCard.tsx");
+  const handler = (name) => {
+    const start = card.indexOf(`const ${name} = `);
+    return card.slice(start, card.indexOf("};", start) + 2);
+  };
   for (const name of ["cancelDrag", "cancelResize"]) {
-    const body = card.slice(card.indexOf(`const ${name} = `), card.indexOf("};", card.indexOf(`const ${name} = `)));
     const saved = bounds(10, 20);
     const moved = bounds(80, 90);
     const state = { current: { pointerId: 1, startBounds: saved } };
@@ -152,11 +157,11 @@ test("a drag or resize interrupted by lost pointer capture commits moved bounds 
     const committed = [];
     const cancel = new Function(
       "dragState", "resizeState", "deferredBounds", "liveBounds", "session", "applyLiveBounds", "stopDuoDragStream",
-      "onBoundsChange", "boundsChanged", "isGroupDragCapture",
-      `${stripTypeScriptTypes(`${body}};`)} return ${name};`
+      "onBoundsChange", "boundsChanged", "isGroupDragCapture", "remoteDragRef",
+      `${stripTypeScriptTypes(`${handler("finishGesture")}\n${handler(name)}`)} return ${name};`
     )(
       state, state, { current: null }, liveBounds, { id: "s1", ...saved }, value => applied.push(value), () => {},
-      (id, next) => committed.push({ id, bounds: next }), boundsChanged, isGroupDragCapture
+      (id, next) => committed.push({ id, bounds: next }), boundsChanged, isGroupDragCapture, { current: undefined }
     );
     cancel({ pointerId: 2 });
     assert.deepEqual(committed, [], `${name}: another pointer cannot end the gesture`);
@@ -189,13 +194,62 @@ test("a drag or resize interrupted by lost pointer capture commits moved bounds 
   assert.match(cancelDrag, /onMovePreview\(region\.id, null\)/u);
 });
 
+test("Duo bounds rejection rolls back only the matching optimistic move", async () => {
+  const read = path => readFile(new URL(`../src/${path}`, import.meta.url), "utf8");
+  const ipc = await read("main/ipc/registerIpc.ts");
+  const app = await read("renderer/src/App.tsx");
+  const session = { id: "a", revision: 1, ...bounds(10, 20) };
+  let sessions = [{ ...session, buffer: "output" }];
+  const pending = new Map();
+  const replies = [];
+  let handleBounds;
+  new Function("ipcMain", "IPC", "isMainRenderer", "getMainWindow", "duo", "terminals",
+    stripTypeScriptTypes(ipc.slice(ipc.indexOf("ipcMain.on(IPC.terminalBounds,"), ipc.indexOf("ipcMain.handle(IPC.terminalRename,")))
+  )(
+    { on(channel, handler) { assert.equal(channel, IPC.terminalBounds); handleBounds = handler; } },
+    IPC, () => true, () => null,
+    { isDraggedByPeer: (id, role) => id === session.id && role === "host" },
+    { getMetadata: id => id === session.id ? session : undefined, setBounds: () => assert.fail("peer owns the drag") }
+  );
+  const terminal = {
+    onSession: listener => listener,
+    setBounds(id, value) {
+      handleBounds({ reply(channel, payload) {
+        assert.equal(channel, IPC.terminalSession);
+        replies.push(structuredClone(payload));
+      } }, id, value);
+    }
+  };
+  const subscribe = app.slice(app.indexOf("const unsubscribeSession ="), app.indexOf("const unsubscribeGitRisk ="));
+  const change = app.slice(app.indexOf("const changeSessionBounds ="), app.indexOf("const toggleSessionFullscreen ="));
+  const { move, receive } = new Function(
+    "window", "terminalApi", "useCallback", "pendingSessionBoundsRef", "setSessions", "boundsEqual", "upsertSession",
+    `const active = true;
+     ${stripTypeScriptTypes(subscribe + change)}
+     return { move: changeSessionBounds, receive: unsubscribeSession };`
+  )({ canvasTTY: { terminal } }, terminal, fn => fn, { current: pending }, update => { sessions = update(sessions); },
+    boundsEqual, upsertSession);
+
+  const first = bounds(80, 90);
+  const second = bounds(140, 150);
+  move(session.id, first);
+  move(session.id, second);
+  assert.deepEqual(replies, [{ session, rejectedBounds: first }, { session, rejectedBounds: second }]);
+  receive(replies[0]);
+  assert.deepEqual(pending.get(session.id)?.bounds, second);
+  assert.deepEqual(sessions, [{ ...session, ...second, buffer: "output" }]);
+  receive(replies[1]);
+  assert.equal(pending.has(session.id), false);
+  assert.deepEqual(sessions, [{ ...session, buffer: "output" }]);
+});
+
 test("Duo drag previews yield to session bounds regardless of commit order", async () => {
   const source = (await readFile(new URL("../src/renderer/src/features/terminal/TerminalCard.tsx", import.meta.url), "utf8")).replaceAll("\r\n", "\n");
   const start = source.indexOf("const remoteDragging = ");
   const effects = source.slice(start, source.indexOf("  useEffect(() => {\n    return () => {", start));
   const render = new Function(
     "session", "remoteDrag", "useEffect", "remoteDragMotion", "liveBounds", "card", "setPosition", "setSize",
-    "requestAnimationFrame", "cancelAnimationFrame",
+    "requestAnimationFrame", "cancelAnimationFrame", "useLayoutEffect", "cancelDrag", "cancelResize",
     `const dragState = {}, resizeState = {}, deferredBounds = {}, fullscreen = false;
      ${stripTypeScriptTypes(effects)}`
   );
@@ -208,6 +262,7 @@ test("Duo drag previews yield to session bounds regardless of commit order", asy
     const card = { current: { style: {} } };
     const state = { ...initial };
     const dependencies = [];
+    const cancelled = [];
     let frame;
     function update(session, drag) {
       let index = 0;
@@ -218,7 +273,8 @@ test("Duo drag previews yield to session bounds regardless of commit order", asy
       }
       render(session, drag, useEffect, motion, live, card,
         position => { state.position = position; }, size => { state.size = size; },
-        tick => { frame = tick; return 1; }, () => { frame = null; });
+        tick => { frame = tick; return 1; }, () => { frame = null; },
+        useEffect, () => cancelled.push("drag"), () => cancelled.push("resize"));
     }
     update(initial, preview);
     frame(performance.now() + 16);
@@ -236,6 +292,7 @@ test("Duo drag previews yield to session bounds regardless of commit order", asy
     }
     assert.deepEqual(live.current, saved, order);
     assert.deepEqual(state, saved, order);
+    assert.deepEqual(cancelled.sort(), ["drag", "resize"], order);
   }
 });
 

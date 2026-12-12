@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { transformSync } from "esbuild";
-import { AGENT_PROVIDERS, DEFAULT_RADIAL_LAUNCHER_ITEMS } from "../src/shared/contracts.ts";
+import { AGENT_PROVIDERS, DEFAULT_RADIAL_LAUNCHER_ITEMS, RADIAL_LAUNCHER_ITEMS } from "../src/shared/contracts.ts";
 import { filterUnavailableProviders } from "../src/shared/providerSelections.ts";
 import { setRadialLauncherItemEnabled } from "../src/renderer/src/features/launcher/radialLauncher.ts";
 import { persistSettingsUpdate } from "../src/renderer/src/features/settings/persistSettings.ts";
@@ -34,13 +34,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function createAppSettingsHandlers(update, recheck = async () => ({ availability: null, settings: {} }), availability) {
+async function createAppSettingsHandlers(update, recheck = async () => ({ availability: null, settings: {} }), availability, get) {
   const source = await readFile(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
   const viewStart = source.indexOf("  const availableProviders = useMemo(");
-  const viewEnd = source.indexOf("  const [mediaData,", viewStart);
+  const viewEnd = source.indexOf("  const [plugins,", viewStart);
   assert.ok(viewStart >= 0 && viewEnd > viewStart, "expected provider filtering in App.tsx");
-  const render = new Function("rawSettings", "agentAvailability", "useMemo", "AGENT_PROVIDERS", "filterUnavailableProviders",
-    `${source.slice(viewStart, viewEnd)}\nreturn settings;`);
+  assert.match(source, /<SettingsPanel\s[^>]*rawSettings=\{editorSettings\}/);
+  const viewCode = transformSync(source.slice(viewStart, viewEnd), { loader: "ts", target: "esnext" }).code;
+  const render = new Function("rawSettings", "agentAvailability", "availabilityConfirmed", "pendingOverrideWrites",
+    "useMemo", "useState", "useLayoutEffect", "setSettings", "AGENT_PROVIDERS", "filterUnavailableProviders",
+    `${viewCode}\nreturn { settings, editorSettings, availableProviders };`);
   const onChangedStart = source.indexOf("    const unsubscribeSettings = window.canvasTTY.settings.onChanged(");
   const onChangedEnd = source.indexOf("    void loadCriticalSnapshot(", onChangedStart);
   const sequencedStart = source.indexOf("  const runSequencedSettingsOp =");
@@ -55,8 +58,16 @@ async function createAppSettingsHandlers(update, recheck = async () => ({ availa
     { loader: "ts", target: "esnext" }
   ).code;
   const applied = [];
+  const setSettings = (next) => {
+    const current = applied.at(-1);
+    const updated = typeof next === "function" ? next(current) : next;
+    if (updated !== current) applied.push(updated);
+  };
   const toasts = [];
   let currentAvailability = null;
+  let availabilityConfirmed = false;
+  let pendingOverrideWrites = 0;
+  let limitsResets = 0;
   let settingsChangedListener = null;
   const handlers = new Function(
     "useCallback",
@@ -74,6 +85,8 @@ async function createAppSettingsHandlers(update, recheck = async () => ({ availa
     "window",
     "setSettings",
     "setAgentAvailability",
+    "setAvailabilityConfirmed",
+    "setPendingOverrideWrites",
     "setLimits",
     "setLimitsLoadState",
     "setLimitsRevision",
@@ -95,6 +108,7 @@ async function createAppSettingsHandlers(update, recheck = async () => ({ availa
       canvasTTY: {
         settings: {
           update,
+          get,
           onChanged: (listener) => {
             settingsChangedListener = listener;
             return () => {};
@@ -103,15 +117,26 @@ async function createAppSettingsHandlers(update, recheck = async () => ({ availa
         agents: { recheck, availability }
       }
     },
-    (next) => applied.push(next),
+    setSettings,
     (next) => { currentAvailability = next; },
+    (next) => { availabilityConfirmed = next; },
+    (updateCount) => { pendingOverrideWrites = updateCount(pendingOverrideWrites); },
     () => {},
     () => {},
-    () => {}
+    () => { limitsResets++; }
   );
   assert.equal(typeof settingsChangedListener, "function", "expected settings.onChanged subscription");
-  const settings = () => render(applied.at(-1), currentAvailability, (fn) => fn(), AGENT_PROVIDERS, filterUnavailableProviders);
-  return { ...handlers, applied, settings, toasts, emitSettingsChanged: (next) => settingsChangedListener(next) };
+  const view = () => {
+    const raw = applied.at(-1);
+    const result = render(raw, currentAvailability, availabilityConfirmed, pendingOverrideWrites,
+      (fn) => fn(), () => [], (effect) => effect(), setSettings, AGENT_PROVIDERS, filterUnavailableProviders);
+    return raw === applied.at(-1) ? result : view();
+  };
+  const radialMenu = (onChange) => {
+    const { editorSettings, settings, availableProviders } = view();
+    return renderRadialMenu(editorSettings, settings, availableProviders, onChange);
+  };
+  return { ...handlers, applied, settings: () => view().settings, radialMenu, toasts, limitsResets: () => limitsResets, emitSettingsChanged: (next) => settingsChangedListener(next) };
 }
 
 const selections = {
@@ -131,11 +156,26 @@ for (const first of ["save", "recheck"]) {
   test(`provider filtering keeps the newer save when ${first} finishes first`, async () => {
     const save = deferred();
     const recheck = deferred();
-    const app = await createAppSettingsHandlers(() => save.promise, () => recheck.promise);
+    const override = deferred();
+    const available = new Set(AGENT_PROVIDERS.filter((id) => id !== "codex"));
+    const availability = Object.fromEntries([...available].map((id) => [id, true]));
+    const initial = { ...selections, radialLauncherItems: [...DEFAULT_RADIAL_LAUNCHER_ITEMS] };
+    const pruned = filterUnavailableProviders(initial, available);
+    let stored = { ...pruned, locale: "ru" };
+    const app = await createAppSettingsHandlers(
+      async (patch) => {
+        if ("locale" in patch) return save.promise;
+        if ("providerCliOverrides" in patch) await override.promise;
+        stored = filterUnavailableProviders({ ...stored, ...patch }, available);
+        return stored;
+      },
+      () => recheck.promise,
+      async () => availability
+    );
     const checking = app.recheckAgentClis();
     const saving = app.persistSettings({ locale: "ru" });
-    const finishRecheck = () => recheck.resolve({ availability: { claude: true }, settings: { ...claudeOnly, locale: "en" } });
-    const finishSave = () => save.resolve({ ...selections, locale: "ru" });
+    const finishRecheck = () => recheck.resolve({ availability, settings: { ...pruned, locale: "en" } });
+    const finishSave = () => save.resolve({ ...initial, locale: "ru" });
     if (first === "save") {
       finishSave();
       await saving;
@@ -146,7 +186,53 @@ for (const first of ["save", "recheck"]) {
       finishSave();
     }
     await Promise.all([saving, checking]);
-    assert.deepEqual(app.settings(), { ...claudeOnly, locale: "ru" });
+    assert.deepEqual(app.settings(), stored);
+    const changingPath = app.persistSettings({ providerCliOverrides: { codex: "/opt/bin/codex" } });
+    let patch;
+    const menu = await app.radialMenu((next) => { patch = next; });
+    assert.equal(menu.label, "7/8");
+    assert.equal(menu.row("kimi").disabled, false);
+    menu.row("kimi").onClick();
+    override.resolve();
+    await changingPath;
+    await app.persistSettings(patch);
+    assert.deepEqual(stored.radialLauncherItems, [...pruned.radialLauncherItems, "kimi"]);
+    assert.deepEqual(app.settings(), stored);
+  });
+}
+
+for (const fails of [false, true]) {
+  test(`radial reset retains newly detected Codex when a manual recheck ${fails ? "fails" : "finishes"} after the save`, async () => {
+    let stored = claudeOnly;
+    const detected = new Set(["claude", "codex"]);
+    const recheck = deferred();
+    const replies = [{ availability: { claude: true }, settings: stored }, recheck.promise];
+    const app = await createAppSettingsHandlers(
+      async (patch) => (stored = filterUnavailableProviders({ ...stored, ...patch }, detected)),
+      async () => replies.shift() ?? { availability: { claude: true, codex: true }, settings: stored }
+    );
+    await app.recheckAgentClis();
+    const checking = app.recheckAgentClis();
+    await app.persistSettings({ radialLauncherItems: [...DEFAULT_RADIAL_LAUNCHER_ITEMS] });
+    assert.equal((await app.radialMenu()).label, "6/8 · Visible: 5");
+
+    if (fails) {
+      recheck.reject(new Error("limits refresh failed"));
+      await assert.rejects(checking, /limits refresh failed/);
+    } else {
+      recheck.resolve({ availability: { claude: true, codex: true }, settings: stored });
+      await checking;
+      assert.deepEqual(app.settings(), stored);
+    }
+
+    let patch;
+    const menu = await app.radialMenu((next) => { patch = next; });
+    menu.row("browser").onClick();
+    await app.persistSettings(patch);
+    assert.ok(stored.radialLauncherItems.includes("codex"));
+    assert.ok(!stored.radialLauncherItems.includes("browser"));
+    if (fails) await app.recheckAgentClis();
+    assert.deepEqual(app.settings(), stored);
   });
 }
 
@@ -168,14 +254,123 @@ test("a CLI override refreshes availability and keeps Codex through radial reset
   assert.ok(stored.radialLauncherItems.includes("codex"));
 });
 
-test("a failed availability read does not reject a confirmed override save", async () => {
-  const saved = { ...selections, providerCliOverrides: {} };
-  const app = await createAppSettingsHandlers(async () => saved, undefined, async () => {
-    throw new Error("availability unavailable");
-  });
-  await app.persistSettings({ providerCliOverrides: {} });
-  assert.deepEqual(app.applied, [saved]);
+async function renderRadialMenu(rawSettings, settings, available, onChange) {
+  const panel = await readFile(new URL("../src/renderer/src/features/settings/SettingsPanel.tsx", import.meta.url), "utf8");
+  const counts = panel.match(/const (?:visible|saved)RadialCount = [^;]+;/g);
+  const start = panel.lastIndexOf("<CanvasMenuLabel>", panel.indexOf('"quickLauncherCount"'));
+  const end = panel.indexOf("<CanvasMenuDivider", start);
+  assert.ok(start >= 0 && end > start, "expected the radial menu in SettingsPanel");
+  const { code } = transformSync(`${counts?.join("\n") ?? ""}
+    const menu = <div>${panel.slice(start, end)}</div>;`, { loader: "tsx", target: "esnext", jsxFactory: "createElement" });
+  const scope = {
+    rawSettings, settings, onChange, RADIAL_LAUNCHER_ITEMS, setRadialLauncherItemEnabled,
+    agentAvailability: Object.fromEntries([...available].map((id) => [id, true])),
+    locale: "en", t: (_, key) => key === "quickLauncherCount" ? "{count}/8" : key,
+    itemLabel: (_, item) => item, missingAgentRow: () => null,
+    CanvasMenuLabel: "label", CanvasMenuRow: "button", ProviderIcon: "icon",
+    createElement: (_, props, ...children) => ({ ...props, children })
+  };
+  const [label, rows] = new Function(...Object.keys(scope), `${code}\nreturn menu.children;`)(...Object.values(scope));
+  return { label: label.children.filter(Boolean).join(""), row: (item) => rows.find((row) => row?.key === item) };
+}
+
+test("hidden Codex cannot replace the last visible radial button", async () => {
+  const raw = { ...selections, radialLauncherItems: ["codex", "browser"] };
+  const available = new Set();
+  const menu = await renderRadialMenu(raw, filterUnavailableProviders(raw, available), available);
+  assert.equal(menu.row("browser").disabled, true);
+  assert.equal(menu.row("note").disabled, false);
+});
+
+test("hidden Codex occupies a radial slot without blocking removal of a visible button", async () => {
+  const raw = { ...selections, radialLauncherItems: [...DEFAULT_RADIAL_LAUNCHER_ITEMS] };
+  const available = new Set(AGENT_PROVIDERS.filter((id) => id !== "codex"));
+  const menu = await renderRadialMenu(raw, filterUnavailableProviders(raw, available), available);
+  assert.equal(menu.label, "8/8 · Visible: 7");
+  assert.equal(menu.row("kimi").disabled, true);
+  assert.equal(menu.row("browser").disabled, false);
+});
+
+test("a rejected override leaves the previous availability confirmed", async () => {
+  const save = deferred();
+  const app = await createAppSettingsHandlers(
+    () => save.promise,
+    async () => ({ availability: { claude: true }, settings: claudeOnly }),
+    async () => ({ claude: true })
+  );
+  await app.recheckAgentClis();
+  app.emitSettingsChanged(selections);
+  assert.deepEqual(app.settings(), claudeOnly);
+  const saving = app.persistSettings({ providerCliOverrides: {} });
+  assert.equal((await app.radialMenu()).label, "5/8");
+  save.reject(new Error("write failed"));
+  await assert.rejects(saving, /write failed/);
+  app.emitSettingsChanged(selections);
+  assert.equal((await app.radialMenu()).label, "5/8");
+  assert.deepEqual(app.toasts, []);
+  assert.equal(app.limitsResets(), 2);
+});
+
+test("a rejected override resyncs settings and availability after a partial main update", async () => {
+  const providerCliOverrides = { codex: "/opt/bin/codex" };
+  const stored = { ...selections, providerCliOverrides };
+  const app = await createAppSettingsHandlers(
+    async () => { throw new Error("limits refresh failed"); },
+    async () => ({ availability: { claude: true }, settings: claudeOnly }),
+    async () => ({ claude: true, codex: true }),
+    async () => stored
+  );
+  await app.recheckAgentClis();
+  await assert.rejects(app.persistSettings({ providerCliOverrides }), /limits refresh failed/);
+  assert.deepEqual(app.settings(), stored);
+  assert.equal((await app.radialMenu()).label, "6/8");
+  assert.deepEqual(app.toasts, []);
+  assert.equal(app.limitsResets(), 2);
+});
+
+test("a rejected override warns and preserves selections when availability also rejects", async () => {
+  const app = await createAppSettingsHandlers(
+    async () => { throw new Error("write failed"); },
+    async () => ({ availability: { claude: true }, settings: claudeOnly }),
+    async () => { throw new Error("availability unavailable"); }
+  );
+  await app.recheckAgentClis();
+  await assert.rejects(app.persistSettings({ providerCliOverrides: {} }), /write failed/);
   assert.deepEqual(app.toasts, ["agentCliRecheckFailed"]);
+  app.emitSettingsChanged(selections);
+  assert.equal((await app.radialMenu()).label, "6/8 · Visible: 5");
+});
+
+test("a failed availability read keeps the confirmed override and hidden Codex through a radial edit", async () => {
+  let stored = claudeOnly;
+  const reading = deferred();
+  const availability = deferred();
+  const app = await createAppSettingsHandlers(
+    async (patch) => (stored = filterUnavailableProviders({ ...stored, ...patch }, new Set(["claude", "codex"]))),
+    async () => ({ availability: { claude: true }, settings: stored }),
+    () => { reading.resolve(); return availability.promise; }
+  );
+  await app.recheckAgentClis();
+  const providerCliOverrides = { codex: "/opt/bin/codex" };
+  const saving = app.persistSettings({ providerCliOverrides });
+  await reading.promise;
+  assert.deepEqual(app.applied, [claudeOnly, { ...claudeOnly, providerCliOverrides }]);
+
+  await app.persistSettings({ radialLauncherItems: [...DEFAULT_RADIAL_LAUNCHER_ITEMS] });
+  assert.deepEqual(app.settings().radialLauncherItems, claudeOnly.radialLauncherItems);
+  assert.ok(stored.radialLauncherItems.includes("codex"));
+  assert.equal((await app.radialMenu()).label, "6/8 · Visible: 5");
+  availability.reject(new Error("availability unavailable"));
+  await saving;
+  assert.deepEqual(app.toasts, ["agentCliRecheckFailed"]);
+
+  let patch;
+  const menu = await app.radialMenu((next) => { patch = next; });
+  assert.equal(menu.row("browser").disabled, false);
+  menu.row("browser").onClick();
+  await app.persistSettings(patch);
+  assert.ok(!stored.radialLauncherItems.includes("browser"));
+  assert.ok(stored.radialLauncherItems.includes("codex"));
 });
 
 test("persistSettings applies the newest confirmed snapshot when the latest save fails while older saves are still in flight", async () => {
@@ -363,4 +558,95 @@ test("settings.onChanged defers broadcasts during in-flight saves, preserves Duo
   const idleExternal = { locale: "en" };
   emitSettingsChanged(idleExternal);
   assert.deepEqual(applied, [idleExternal]);
+});
+
+test("SettingsPanel queues CLI overrides, preserves dirty drafts and rolls back failed saves", async () => {
+  const panel = await readFile(new URL("../src/renderer/src/features/settings/SettingsPanel.tsx", import.meta.url), "utf8");
+  const start = panel.indexOf("const [cliOverrideDrafts,");
+  const end = panel.indexOf("const changeAgentDefaultProfile =", start);
+  assert.ok(start >= 0 && end > start, "expected the CLI override queue in SettingsPanel");
+  const { code } = transformSync(panel.slice(start, end), { loader: "ts", target: "esnext" });
+  const settings = { providerCliOverrides: {} };
+  const saves = [];
+  const first = deferred();
+  const second = deferred();
+  let drafts;
+  let syncDrafts;
+  const scope = {
+    settings, AGENT_PROVIDERS,
+    useState(init) {
+      drafts = init();
+      return [drafts, (update) => { drafts = update(drafts); }];
+    },
+    useRef: (current) => ({ current }),
+    useEffect: (effect) => { syncDrafts = effect; },
+    onSaveCliOverrides: async (overrides) => {
+      saves.push({ ...overrides });
+      if (saves.length === 1) return first.promise;
+      if (saves.length === 2) return second.promise;
+      return !("opencode" in overrides);
+    }
+  };
+  const { commit, queue, saved, dirty } = new Function(...Object.keys(scope), `${code}
+    return { commit: commitProviderCliOverride, queue: cliOverrideQueueRef,
+      saved: savedCliOverridesRef, dirty: dirtyCliOverrideProvidersRef };`)(...Object.values(scope));
+  syncDrafts();
+
+  const codex = "/opt/bin/codex";
+  const claude = "/opt/bin/claude";
+  commit("codex", codex);
+  const codexSave = queue.current;
+  await Promise.resolve();
+  assert.deepEqual(saves, [{ codex }]);
+  commit("claude", claude);
+  dirty.current.add("kimi");
+  drafts = { ...drafts, kimi: "/unfinished/kimi" };
+  await Promise.resolve();
+  assert.deepEqual(saves, [{ codex }], "Claude must wait for Codex");
+  first.resolve(true);
+  await codexSave;
+  assert.deepEqual(saves, [{ codex }, { codex, claude }]);
+  settings.providerCliOverrides = { codex };
+  syncDrafts();
+  assert.equal(drafts.kimi, "/unfinished/kimi");
+  second.resolve(true);
+  await queue.current;
+  assert.deepEqual(saved.current, { codex, claude });
+
+  const opencode = "/opt/bin/opencode";
+  commit("opencode", opencode);
+  assert.equal(drafts.opencode, opencode);
+  await queue.current;
+  assert.deepEqual(saves[2], { codex, claude, opencode });
+  assert.deepEqual(saved.current, { codex, claude });
+  assert.equal(drafts.opencode, "");
+  const qwen = "/opt/bin/qwen";
+  commit("qwen", qwen);
+  await queue.current;
+  assert.deepEqual(saves[3], { codex, claude, qwen });
+});
+
+test("a rejected override skips settings.get when a newer locale save starts during availability recovery", async () => {
+  const reading = deferred();
+  const availability = deferred();
+  let getCalls = 0;
+  const app = await createAppSettingsHandlers(
+    async (patch) => {
+      if ("providerCliOverrides" in patch) throw new Error("override rejected");
+      return { ...selections, ...patch };
+    },
+    undefined,
+    () => { reading.resolve(); return availability.promise; },
+    async () => { getCalls++; return { ...selections, locale: "en" }; }
+  );
+  const rejected = assert.rejects(
+    app.persistSettings({ providerCliOverrides: { codex: "/opt/bin/codex" } }),
+    /override rejected/
+  );
+  await reading.promise;
+  await app.persistSettings({ locale: "ru" });
+  availability.resolve({ codex: true, claude: true });
+  await rejected;
+  assert.equal(getCalls, 0);
+  assert.equal(app.settings().locale, "ru");
 });
